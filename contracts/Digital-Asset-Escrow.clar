@@ -213,11 +213,26 @@
 
 (define-constant err-heir-update-cooldown (err u111))
 (define-constant err-same-heir-config (err u112))
+(define-constant err-invalid-token (err u113))
+(define-constant err-token-transfer-failed (err u114))
 (define-constant heir-update-cooldown u1008)
 
 (define-map HeirUpdates
     principal
     uint
+)
+
+(define-map TokenBalances
+    {
+        user: principal,
+        token: principal,
+    }
+    uint
+)
+
+(define-map SupportedTokens
+    principal
+    bool
 )
 
 (define-public (update-heirs
@@ -396,4 +411,180 @@
             can-update: (>= time-since-update heir-update-cooldown),
         }
     )
+)
+
+(define-trait sip-010-trait (
+    (transfer
+        (uint principal principal (optional (buff 34)))
+        (response bool uint)
+    )
+    (get-name
+        ()
+        (response (string-ascii 32) uint)
+    )
+    (get-symbol
+        ()
+        (response (string-ascii 32) uint)
+    )
+    (get-decimals
+        ()
+        (response uint uint)
+    )
+    (get-balance
+        (principal)
+        (response uint uint)
+    )
+    (get-total-supply
+        ()
+        (response uint uint)
+    )
+    (get-token-uri
+        ()
+        (response (optional (string-utf8 256)) uint)
+    )
+))
+
+(define-public (register-token (token principal))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (ok (map-set SupportedTokens token true))
+    )
+)
+
+(define-public (deposit-token
+        (token <sip-010-trait>)
+        (amount uint)
+    )
+    (let (
+            (user-data (unwrap! (map-get? Users tx-sender) err-not-registered))
+            (token-contract (contract-of token))
+            (is-supported (default-to false (map-get? SupportedTokens token-contract)))
+            (current-balance (default-to u0
+                (map-get? TokenBalances {
+                    user: tx-sender,
+                    token: token-contract,
+                })
+            ))
+        )
+        (asserts! is-supported err-invalid-token)
+        (asserts! (> amount u0) err-invalid-amount)
+        (match (contract-call? token transfer amount tx-sender (as-contract tx-sender)
+            none
+        )
+            success (begin
+                (map-set TokenBalances {
+                    user: tx-sender,
+                    token: token-contract,
+                }
+                    (+ current-balance amount)
+                )
+                (ok (map-set Users tx-sender
+                    (merge user-data { last-active: burn-block-height })
+                ))
+            )
+            error
+            err-token-transfer-failed
+        )
+    )
+)
+
+(define-public (withdraw-token
+        (token <sip-010-trait>)
+        (amount uint)
+    )
+    (let (
+            (user-data (unwrap! (map-get? Users tx-sender) err-not-registered))
+            (token-contract (contract-of token))
+            (current-balance (default-to u0
+                (map-get? TokenBalances {
+                    user: tx-sender,
+                    token: token-contract,
+                })
+            ))
+        )
+        (asserts! (> amount u0) err-invalid-amount)
+        (asserts! (<= amount current-balance) err-insufficient-balance)
+        (match (as-contract (contract-call? token transfer amount (as-contract tx-sender) tx-sender
+            none
+        ))
+            success (begin
+                (map-set TokenBalances {
+                    user: tx-sender,
+                    token: token-contract,
+                }
+                    (- current-balance amount)
+                )
+                (ok (map-set Users tx-sender
+                    (merge user-data { last-active: burn-block-height })
+                ))
+            )
+            error
+            err-token-transfer-failed
+        )
+    )
+)
+
+(define-public (claim-token-inheritance
+        (token <sip-010-trait>)
+        (deceased principal)
+    )
+    (let (
+            (user-data (unwrap! (map-get? Users deceased) err-not-registered))
+            (current-time burn-block-height)
+            (inactivity (- current-time (get last-active user-data)))
+            (death-votes (default-to u0 (map-get? DeathConfirmations deceased)))
+            (heirs (get heirs user-data))
+            (shares (get heir-shares user-data))
+            (total-shares (get total-shares user-data))
+            (heir-index (unwrap! (index-of heirs tx-sender) err-not-heir))
+            (heir-share (unwrap! (element-at shares heir-index) err-not-heir))
+            (token-contract (contract-of token))
+            (total-token-balance (default-to u0
+                (map-get? TokenBalances {
+                    user: deceased,
+                    token: token-contract,
+                })
+            ))
+            (claim-amount (/ (* total-token-balance heir-share) total-shares))
+        )
+        (asserts!
+            (or
+                (>= inactivity (var-get inactivity-period))
+                (>= death-votes (var-get oracle-threshold))
+            )
+            err-still-active
+        )
+        (asserts! (> claim-amount u0) err-invalid-amount)
+        (match (as-contract (contract-call? token transfer claim-amount (as-contract tx-sender)
+            tx-sender none
+        ))
+            success (begin
+                (map-set TokenBalances {
+                    user: deceased,
+                    token: token-contract,
+                }
+                    (- total-token-balance claim-amount)
+                )
+                (ok true)
+            )
+            error
+            err-token-transfer-failed
+        )
+    )
+)
+
+(define-read-only (get-token-balance
+        (user principal)
+        (token principal)
+    )
+    (default-to u0
+        (map-get? TokenBalances {
+            user: user,
+            token: token,
+        })
+    )
+)
+
+(define-read-only (is-token-supported (token principal))
+    (default-to false (map-get? SupportedTokens token))
 )
