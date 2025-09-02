@@ -86,6 +86,9 @@
 (define-public (register-oracle (oracle principal))
     (begin
         (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (not (is-eq oracle 'SP000000000000000000002Q6VF78))
+            err-invalid-amount
+        )
         (ok (map-set Oracles oracle true))
     )
 )
@@ -101,6 +104,9 @@
                 })
             ))
         )
+        (asserts! (not (is-eq user 'SP000000000000000000002Q6VF78))
+            err-invalid-amount
+        )
         (asserts! (not has-voted) err-invalid-proof)
         (map-set OracleVotes {
             user: user,
@@ -113,7 +119,7 @@
     )
 )
 
-(define-public (claim-inheritance (deceased principal))
+(define-public (request-inheritance-claim (deceased principal))
     (let (
             (user-data (unwrap! (map-get? Users deceased) err-not-registered))
             (current-time burn-block-height)
@@ -125,6 +131,20 @@
             (heir-index (unwrap! (index-of heirs tx-sender) err-not-heir))
             (heir-share (unwrap! (element-at shares heir-index) err-not-heir))
             (claim-amount (/ (* (get balance user-data) heir-share) total-shares))
+            (verification (map-get? BeneficiaryVerifications {
+                deceased: deceased,
+                heir: tx-sender,
+            }))
+            (inheritance-limit (default-to claim-amount
+                (map-get? InheritanceLimits {
+                    user: deceased,
+                    heir: tx-sender,
+                })
+            ))
+            (final-amount (if (<= claim-amount inheritance-limit)
+                claim-amount
+                inheritance-limit
+            ))
         )
         (asserts!
             (or
@@ -133,7 +153,46 @@
             )
             err-still-active
         )
+        (asserts!
+            (and (is-some verification) (get verified (unwrap-panic verification)))
+            err-not-verified
+        )
+        (ok (map-set ClaimRequests {
+            deceased: deceased,
+            heir: tx-sender,
+        } {
+            amount: final-amount,
+            request-time: current-time,
+            claim-type: "STX",
+        }))
+    )
+)
+
+(define-public (claim-inheritance (deceased principal))
+    (let (
+            (claim-request (unwrap!
+                (map-get? ClaimRequests {
+                    deceased: deceased,
+                    heir: tx-sender,
+                })
+                err-not-registered
+            ))
+            (user-data (unwrap! (map-get? Users deceased) err-not-registered))
+            (current-time burn-block-height)
+            (request-time (get request-time claim-request))
+            (time-elapsed (- current-time request-time))
+            (claim-amount (get amount claim-request))
+        )
+        (asserts! (not (is-eq deceased 'SP000000000000000000002Q6VF78))
+            err-invalid-amount
+        )
+        (asserts! (>= time-elapsed claim-delay-period) err-claim-locked)
+        (asserts! (is-eq (get claim-type claim-request) "STX") err-invalid-amount)
         (try! (as-contract (stx-transfer? claim-amount (as-contract tx-sender) tx-sender)))
+        (map-delete ClaimRequests {
+            deceased: deceased,
+            heir: tx-sender,
+        })
         (ok (map-set Users deceased
             (merge user-data { balance: (- (get balance user-data) claim-amount) })
         ))
@@ -143,6 +202,7 @@
 (define-public (update-inactivity-period (new-period uint))
     (begin
         (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> new-period u0) err-invalid-amount)
         (ok (var-set inactivity-period new-period))
     )
 )
@@ -150,6 +210,7 @@
 (define-public (update-oracle-threshold (new-threshold uint))
     (begin
         (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> new-threshold u0) err-invalid-amount)
         (ok (var-set oracle-threshold new-threshold))
     )
 )
@@ -194,6 +255,24 @@
     )
 )
 
+(define-public (partial-withdraw (amount uint))
+    (let (
+            (user-data (unwrap! (map-get? Users tx-sender) err-not-registered))
+            (current-balance (get balance user-data))
+            (max-withdrawal (/ (* current-balance max-withdrawal-percentage) u100))
+        )
+        (asserts! (> amount u0) err-invalid-amount)
+        (asserts! (<= amount max-withdrawal) err-withdrawal-limit)
+        (try! (as-contract (stx-transfer? amount (as-contract tx-sender) tx-sender)))
+        (ok (map-set Users tx-sender
+            (merge user-data {
+                balance: (- current-balance amount),
+                last-active: burn-block-height,
+            })
+        ))
+    )
+)
+
 (define-read-only (get-emergency-withdrawal-status (user principal))
     (let (
             (last-emergency (default-to u0 (map-get? EmergencyWithdrawals user)))
@@ -215,7 +294,15 @@
 (define-constant err-same-heir-config (err u112))
 (define-constant err-invalid-token (err u113))
 (define-constant err-token-transfer-failed (err u114))
+(define-constant err-verification-failed (err u115))
+(define-constant err-already-verified (err u116))
+(define-constant err-not-verified (err u117))
+(define-constant err-claim-locked (err u118))
+(define-constant err-withdrawal-limit (err u119))
+(define-constant err-inheritance-limit (err u120))
 (define-constant heir-update-cooldown u1008)
+(define-constant claim-delay-period u1008)
+(define-constant max-withdrawal-percentage u50)
 
 (define-map HeirUpdates
     principal
@@ -233,6 +320,38 @@
 (define-map SupportedTokens
     principal
     bool
+)
+
+(define-map BeneficiaryVerifications
+    {
+        deceased: principal,
+        heir: principal,
+    }
+    {
+        verified: bool,
+        verification-hash: (buff 64),
+        verification-time: uint,
+    }
+)
+
+(define-map ClaimRequests
+    {
+        deceased: principal,
+        heir: principal,
+    }
+    {
+        amount: uint,
+        request-time: uint,
+        claim-type: (string-ascii 10),
+    }
+)
+
+(define-map InheritanceLimits
+    {
+        user: principal,
+        heir: principal,
+    }
+    uint
 )
 
 (define-public (update-heirs
@@ -319,6 +438,9 @@
             err-heir-update-cooldown
         )
         (asserts! (> (len current-heirs) u1) err-invalid-heir)
+        (asserts! (not (is-eq heir-to-remove 'SP000000000000000000002Q6VF78))
+            err-invalid-amount
+        )
         (let (
                 (updated-heirs (filter-heir current-heirs heir-to-remove))
                 (updated-shares (filter-share current-shares current-heirs heir-to-remove))
@@ -447,6 +569,9 @@
 (define-public (register-token (token principal))
     (begin
         (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (not (is-eq token 'SP000000000000000000002Q6VF78))
+            err-invalid-amount
+        )
         (ok (map-set SupportedTokens token true))
     )
 )
@@ -546,6 +671,10 @@
                 })
             ))
             (claim-amount (/ (* total-token-balance heir-share) total-shares))
+            (verification (map-get? BeneficiaryVerifications {
+                deceased: deceased,
+                heir: tx-sender,
+            }))
         )
         (asserts!
             (or
@@ -553,6 +682,10 @@
                 (>= death-votes (var-get oracle-threshold))
             )
             err-still-active
+        )
+        (asserts!
+            (and (is-some verification) (get verified (unwrap-panic verification)))
+            err-not-verified
         )
         (asserts! (> claim-amount u0) err-invalid-amount)
         (match (as-contract (contract-call? token transfer claim-amount (as-contract tx-sender)
@@ -587,4 +720,148 @@
 
 (define-read-only (is-token-supported (token principal))
     (default-to false (map-get? SupportedTokens token))
+)
+
+(define-public (verify-beneficiary
+        (deceased principal)
+        (verification-code (buff 32))
+    )
+    (let (
+            (user-data (unwrap! (map-get? Users deceased) err-not-registered))
+            (heirs (get heirs user-data))
+            (current-verification (map-get? BeneficiaryVerifications {
+                deceased: deceased,
+                heir: tx-sender,
+            }))
+            (expected-hash (sha256 (concat (unwrap-panic (to-consensus-buff? tx-sender))
+                (unwrap-panic (to-consensus-buff? deceased))
+            )))
+        )
+        (asserts! (is-some (index-of heirs tx-sender)) err-not-heir)
+        (asserts! (is-none current-verification) err-already-verified)
+        (asserts! (is-eq verification-code expected-hash) err-verification-failed)
+        (ok (map-set BeneficiaryVerifications {
+            deceased: deceased,
+            heir: tx-sender,
+        } {
+            verified: true,
+            verification-hash: verification-code,
+            verification-time: burn-block-height,
+        }))
+    )
+)
+
+(define-public (revoke-beneficiary-verification
+        (deceased principal)
+        (heir principal)
+    )
+    (let (
+            (user-data (unwrap! (map-get? Users deceased) err-not-registered))
+            (heirs (get heirs user-data))
+        )
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (is-some (index-of heirs heir)) err-not-heir)
+        (ok (map-delete BeneficiaryVerifications {
+            deceased: deceased,
+            heir: heir,
+        }))
+    )
+)
+
+(define-read-only (get-verification-status
+        (deceased principal)
+        (heir principal)
+    )
+    (map-get? BeneficiaryVerifications {
+        deceased: deceased,
+        heir: heir,
+    })
+)
+
+(define-read-only (is-heir-verified
+        (deceased principal)
+        (heir principal)
+    )
+    (let ((verification (map-get? BeneficiaryVerifications {
+            deceased: deceased,
+            heir: heir,
+        })))
+        (if (is-some verification)
+            (get verified (unwrap-panic verification))
+            false
+        )
+    )
+)
+
+(define-public (set-inheritance-limit
+        (heir principal)
+        (limit uint)
+    )
+    (let (
+            (user-data (unwrap! (map-get? Users tx-sender) err-not-registered))
+            (heirs (get heirs user-data))
+        )
+        (asserts! (is-some (index-of heirs heir)) err-not-heir)
+        (asserts! (> limit u0) err-invalid-amount)
+        (ok (map-set InheritanceLimits {
+            user: tx-sender,
+            heir: heir,
+        }
+            limit
+        ))
+    )
+)
+
+(define-public (remove-inheritance-limit (heir principal))
+    (let (
+            (user-data (unwrap! (map-get? Users tx-sender) err-not-registered))
+            (heirs (get heirs user-data))
+        )
+        (asserts! (is-some (index-of heirs heir)) err-not-heir)
+        (ok (map-delete InheritanceLimits {
+            user: tx-sender,
+            heir: heir,
+        }))
+    )
+)
+
+(define-read-only (get-inheritance-limit
+        (user principal)
+        (heir principal)
+    )
+    (map-get? InheritanceLimits {
+        user: user,
+        heir: heir,
+    })
+)
+
+(define-read-only (get-claim-request
+        (deceased principal)
+        (heir principal)
+    )
+    (map-get? ClaimRequests {
+        deceased: deceased,
+        heir: heir,
+    })
+)
+
+(define-read-only (can-claim-now
+        (deceased principal)
+        (heir principal)
+    )
+    (let ((claim-request (map-get? ClaimRequests {
+            deceased: deceased,
+            heir: heir,
+        })))
+        (if (is-some claim-request)
+            (let (
+                    (request-time (get request-time (unwrap-panic claim-request)))
+                    (current-time burn-block-height)
+                    (time-elapsed (- current-time request-time))
+                )
+                (>= time-elapsed claim-delay-period)
+            )
+            false
+        )
+    )
 )
