@@ -865,3 +865,376 @@
         )
     )
 )
+
+;; ===============================================
+;; DIGITAL ASSET BACKUP SYSTEM
+;; ===============================================
+
+;; Error constants for backup system
+(define-constant err-backup-not-found (err u200))
+(define-constant err-backup-already-exists (err u201))
+(define-constant err-invalid-backup-data (err u202))
+(define-constant err-backup-expired (err u203))
+(define-constant err-unauthorized-backup-access (err u204))
+(define-constant err-backup-limit-exceeded (err u205))
+(define-constant err-invalid-encryption-key (err u206))
+
+;; Constants for backup system
+(define-constant max-backups-per-user u10)
+(define-constant backup-expiry-blocks u525600) ;; ~1 year in blocks
+(define-constant max-backup-size u1000) ;; Max characters in backup data
+
+;; Data structures for backup system
+(define-map DigitalAssetBackups
+    {
+        user: principal,
+        backup-id: (buff 32),
+    }
+    {
+        encrypted-data: (string-utf8 1000),
+        backup-type: (string-ascii 50),
+        creation-time: uint,
+        expiry-time: uint,
+        access-count: uint,
+        metadata-hash: (buff 32),
+        recovery-hints: (string-ascii 200),
+    }
+)
+
+(define-map BackupAccessLog
+    {
+        user: principal,
+        backup-id: (buff 32),
+        accessor: principal,
+    }
+    {
+        access-time: uint,
+        access-type: (string-ascii 20),
+    }
+)
+
+(define-map UserBackupCounts
+    principal
+    uint
+)
+
+(define-map BackupSharedAccess
+    {
+        user: principal,
+        backup-id: (buff 32),
+        shared-with: principal,
+    }
+    {
+        granted: bool,
+        grant-time: uint,
+        access-level: (string-ascii 20), ;; "READ" or "FULL"
+    }
+)
+
+;; Create encrypted backup of digital asset information
+(define-public (create-digital-backup
+        (backup-id (buff 32))
+        (encrypted-data (string-utf8 1000))
+        (backup-type (string-ascii 50))
+        (recovery-hints (string-ascii 200))
+        (encryption-key-hash (buff 32))
+    )
+    (let (
+            (user tx-sender)
+            (current-time burn-block-height)
+            (expiry-time (+ current-time backup-expiry-blocks))
+            (current-backups (default-to u0 (map-get? UserBackupCounts user)))
+            (backup-exists (map-get? DigitalAssetBackups {
+                user: user,
+                backup-id: backup-id,
+            }))
+        )
+        (asserts! (is-none backup-exists) err-backup-already-exists)
+        (asserts! (< current-backups max-backups-per-user) err-backup-limit-exceeded)
+        (asserts! (> (len encrypted-data) u0) err-invalid-backup-data)
+        (asserts! (> (len backup-type) u0) err-invalid-backup-data)
+        (asserts! (> (len encryption-key-hash) u0) err-invalid-encryption-key)
+        (asserts! (<= (len encrypted-data) max-backup-size) err-invalid-backup-data)
+        
+        ;; Generate metadata hash for integrity verification
+        (let (
+                (metadata-hash (sha256 (concat
+                    (unwrap-panic (to-consensus-buff? user))
+                    (concat backup-id encryption-key-hash)
+                )))
+            )
+            ;; Create the backup record
+            (map-set DigitalAssetBackups {
+                user: user,
+                backup-id: backup-id,
+            } {
+                encrypted-data: encrypted-data,
+                backup-type: backup-type,
+                creation-time: current-time,
+                expiry-time: expiry-time,
+                access-count: u0,
+                metadata-hash: metadata-hash,
+                recovery-hints: recovery-hints,
+            })
+            
+            ;; Update backup count
+            (map-set UserBackupCounts user (+ current-backups u1))
+            
+            ;; Log the creation
+            (map-set BackupAccessLog {
+                user: user,
+                backup-id: backup-id,
+                accessor: user,
+            } {
+                access-time: current-time,
+                access-type: "CREATE",
+            })
+            
+            (ok backup-id)
+        )
+    )
+)
+
+;; Retrieve digital asset backup
+(define-public (retrieve-digital-backup
+        (owner principal)
+        (backup-id (buff 32))
+        (decryption-key-hash (buff 32))
+    )
+    (let (
+            (backup-data (unwrap! (map-get? DigitalAssetBackups {
+                user: owner,
+                backup-id: backup-id,
+            }) err-backup-not-found))
+            (current-time burn-block-height)
+            (has-access (or
+                (is-eq tx-sender owner)
+                (is-some (map-get? BackupSharedAccess {
+                    user: owner,
+                    backup-id: backup-id,
+                    shared-with: tx-sender,
+                }))
+            ))
+        )
+        ;; Check access permissions
+        (asserts! has-access err-unauthorized-backup-access)
+        
+        ;; Check if backup hasn't expired
+        (asserts! (< current-time (get expiry-time backup-data)) err-backup-expired)
+        
+        ;; Verify encryption key hash matches for integrity
+        (let (
+                (expected-hash (sha256 (concat
+                    (unwrap-panic (to-consensus-buff? owner))
+                    (concat backup-id decryption-key-hash)
+                )))
+            )
+            (asserts! (is-eq expected-hash (get metadata-hash backup-data)) err-invalid-encryption-key)
+            
+            ;; Update access count and log
+            (map-set DigitalAssetBackups {
+                user: owner,
+                backup-id: backup-id,
+            }
+                (merge backup-data {
+                    access-count: (+ (get access-count backup-data) u1)
+                })
+            )
+            
+            (map-set BackupAccessLog {
+                user: owner,
+                backup-id: backup-id,
+                accessor: tx-sender,
+            } {
+                access-time: current-time,
+                access-type: "RETRIEVE",
+            })
+            
+            (ok backup-data)
+        )
+    )
+)
+
+;; Update backup expiry time (owner only)
+(define-public (extend-backup-expiry
+        (backup-id (buff 32))
+        (additional-blocks uint)
+    )
+    (let (
+            (backup-data (unwrap! (map-get? DigitalAssetBackups {
+                user: tx-sender,
+                backup-id: backup-id,
+            }) err-backup-not-found))
+            (current-expiry (get expiry-time backup-data))
+            (new-expiry (+ current-expiry additional-blocks))
+        )
+        (asserts! (> additional-blocks u0) err-invalid-backup-data)
+        (asserts! (<= additional-blocks backup-expiry-blocks) err-invalid-backup-data)
+        
+        (ok (map-set DigitalAssetBackups {
+            user: tx-sender,
+            backup-id: backup-id,
+        }
+            (merge backup-data { expiry-time: new-expiry })
+        ))
+    )
+)
+
+;; Grant backup access to another user
+(define-public (grant-backup-access
+        (backup-id (buff 32))
+        (grantee principal)
+        (access-level (string-ascii 20))
+    )
+    (let (
+            (backup-exists (map-get? DigitalAssetBackups {
+                user: tx-sender,
+                backup-id: backup-id,
+            }))
+            (current-time burn-block-height)
+        )
+        (asserts! (is-some backup-exists) err-backup-not-found)
+        (asserts! (not (is-eq tx-sender grantee)) err-invalid-backup-data)
+        (asserts! (or (is-eq access-level "READ") (is-eq access-level "FULL")) err-invalid-backup-data)
+        
+        (ok (map-set BackupSharedAccess {
+            user: tx-sender,
+            backup-id: backup-id,
+            shared-with: grantee,
+        } {
+            granted: true,
+            grant-time: current-time,
+            access-level: access-level,
+        }))
+    )
+)
+
+;; Revoke backup access
+(define-public (revoke-backup-access
+        (backup-id (buff 32))
+        (grantee principal)
+    )
+    (let (
+            (backup-exists (map-get? DigitalAssetBackups {
+                user: tx-sender,
+                backup-id: backup-id,
+            }))
+        )
+        (asserts! (is-some backup-exists) err-backup-not-found)
+        
+        (ok (map-delete BackupSharedAccess {
+            user: tx-sender,
+            backup-id: backup-id,
+            shared-with: grantee,
+        }))
+    )
+)
+
+;; Delete backup (owner only)
+(define-public (delete-digital-backup (backup-id (buff 32)))
+    (let (
+            (backup-exists (map-get? DigitalAssetBackups {
+                user: tx-sender,
+                backup-id: backup-id,
+            }))
+            (current-backups (default-to u0 (map-get? UserBackupCounts tx-sender)))
+        )
+        (asserts! (is-some backup-exists) err-backup-not-found)
+        
+        ;; Delete backup and update count
+        (map-delete DigitalAssetBackups {
+            user: tx-sender,
+            backup-id: backup-id,
+        })
+        
+        (map-set UserBackupCounts tx-sender (- current-backups u1))
+        
+        ;; Log the deletion
+        (map-set BackupAccessLog {
+            user: tx-sender,
+            backup-id: backup-id,
+            accessor: tx-sender,
+        } {
+            access-time: burn-block-height,
+            access-type: "DELETE",
+        })
+        
+        (ok true)
+    )
+)
+
+;; Read-only functions for backup system
+(define-read-only (get-backup-info
+        (user principal)
+        (backup-id (buff 32))
+    )
+    (map-get? DigitalAssetBackups {
+        user: user,
+        backup-id: backup-id,
+    })
+)
+
+(define-read-only (get-user-backup-count (user principal))
+    (default-to u0 (map-get? UserBackupCounts user))
+)
+
+(define-read-only (has-backup-access
+        (owner principal)
+        (backup-id (buff 32))
+        (accessor principal)
+    )
+    (or
+        (is-eq owner accessor)
+        (is-some (map-get? BackupSharedAccess {
+            user: owner,
+            backup-id: backup-id,
+            shared-with: accessor,
+        }))
+    )
+)
+
+(define-read-only (get-backup-access-info
+        (owner principal)
+        (backup-id (buff 32))
+        (accessor principal)
+    )
+    (map-get? BackupSharedAccess {
+        user: owner,
+        backup-id: backup-id,
+        shared-with: accessor,
+    })
+)
+
+(define-read-only (is-backup-expired
+        (user principal)
+        (backup-id (buff 32))
+    )
+    (let (
+            (backup-data (map-get? DigitalAssetBackups {
+                user: user,
+                backup-id: backup-id,
+            }))
+        )
+        (if (is-some backup-data)
+            (> burn-block-height (get expiry-time (unwrap-panic backup-data)))
+            true
+        )
+    )
+)
+
+(define-read-only (get-backup-expiry-time
+        (user principal)
+        (backup-id (buff 32))
+    )
+    (let (
+            (backup-data (map-get? DigitalAssetBackups {
+                user: user,
+                backup-id: backup-id,
+            }))
+        )
+        (if (is-some backup-data)
+            (some (get expiry-time (unwrap-panic backup-data)))
+            none
+        )
+    )
+)
