@@ -878,6 +878,7 @@
 (define-constant err-unauthorized-backup-access (err u204))
 (define-constant err-backup-limit-exceeded (err u205))
 (define-constant err-invalid-encryption-key (err u206))
+(define-constant err-key-rotation-failed (err u207))
 
 ;; Constants for backup system
 (define-constant max-backups-per-user u10)
@@ -950,19 +951,20 @@
             }))
         )
         (asserts! (is-none backup-exists) err-backup-already-exists)
-        (asserts! (< current-backups max-backups-per-user) err-backup-limit-exceeded)
+        (asserts! (< current-backups max-backups-per-user)
+            err-backup-limit-exceeded
+        )
         (asserts! (> (len encrypted-data) u0) err-invalid-backup-data)
         (asserts! (> (len backup-type) u0) err-invalid-backup-data)
         (asserts! (> (len encryption-key-hash) u0) err-invalid-encryption-key)
-        (asserts! (<= (len encrypted-data) max-backup-size) err-invalid-backup-data)
-        
+        (asserts! (<= (len encrypted-data) max-backup-size)
+            err-invalid-backup-data
+        )
+
         ;; Generate metadata hash for integrity verification
-        (let (
-                (metadata-hash (sha256 (concat
-                    (unwrap-panic (to-consensus-buff? user))
-                    (concat backup-id encryption-key-hash)
-                )))
-            )
+        (let ((metadata-hash (sha256 (concat (unwrap-panic (to-consensus-buff? user))
+                (concat backup-id encryption-key-hash)
+            ))))
             ;; Create the backup record
             (map-set DigitalAssetBackups {
                 user: user,
@@ -976,10 +978,10 @@
                 metadata-hash: metadata-hash,
                 recovery-hints: recovery-hints,
             })
-            
+
             ;; Update backup count
             (map-set UserBackupCounts user (+ current-backups u1))
-            
+
             ;; Log the creation
             (map-set BackupAccessLog {
                 user: user,
@@ -989,7 +991,7 @@
                 access-time: current-time,
                 access-type: "CREATE",
             })
-            
+
             (ok backup-id)
         )
     )
@@ -1002,10 +1004,13 @@
         (decryption-key-hash (buff 32))
     )
     (let (
-            (backup-data (unwrap! (map-get? DigitalAssetBackups {
-                user: owner,
-                backup-id: backup-id,
-            }) err-backup-not-found))
+            (backup-data (unwrap!
+                (map-get? DigitalAssetBackups {
+                    user: owner,
+                    backup-id: backup-id,
+                })
+                err-backup-not-found
+            ))
             (current-time burn-block-height)
             (has-access (or
                 (is-eq tx-sender owner)
@@ -1018,29 +1023,28 @@
         )
         ;; Check access permissions
         (asserts! has-access err-unauthorized-backup-access)
-        
+
         ;; Check if backup hasn't expired
-        (asserts! (< current-time (get expiry-time backup-data)) err-backup-expired)
-        
+        (asserts! (< current-time (get expiry-time backup-data))
+            err-backup-expired
+        )
+
         ;; Verify encryption key hash matches for integrity
-        (let (
-                (expected-hash (sha256 (concat
-                    (unwrap-panic (to-consensus-buff? owner))
-                    (concat backup-id decryption-key-hash)
-                )))
+        (let ((expected-hash (sha256 (concat (unwrap-panic (to-consensus-buff? owner))
+                (concat backup-id decryption-key-hash)
+            ))))
+            (asserts! (is-eq expected-hash (get metadata-hash backup-data))
+                err-invalid-encryption-key
             )
-            (asserts! (is-eq expected-hash (get metadata-hash backup-data)) err-invalid-encryption-key)
-            
+
             ;; Update access count and log
             (map-set DigitalAssetBackups {
                 user: owner,
                 backup-id: backup-id,
             }
-                (merge backup-data {
-                    access-count: (+ (get access-count backup-data) u1)
-                })
+                (merge backup-data { access-count: (+ (get access-count backup-data) u1) })
             )
-            
+
             (map-set BackupAccessLog {
                 user: owner,
                 backup-id: backup-id,
@@ -1049,7 +1053,7 @@
                 access-time: current-time,
                 access-type: "RETRIEVE",
             })
-            
+
             (ok backup-data)
         )
     )
@@ -1061,16 +1065,21 @@
         (additional-blocks uint)
     )
     (let (
-            (backup-data (unwrap! (map-get? DigitalAssetBackups {
-                user: tx-sender,
-                backup-id: backup-id,
-            }) err-backup-not-found))
+            (backup-data (unwrap!
+                (map-get? DigitalAssetBackups {
+                    user: tx-sender,
+                    backup-id: backup-id,
+                })
+                err-backup-not-found
+            ))
             (current-expiry (get expiry-time backup-data))
             (new-expiry (+ current-expiry additional-blocks))
         )
         (asserts! (> additional-blocks u0) err-invalid-backup-data)
-        (asserts! (<= additional-blocks backup-expiry-blocks) err-invalid-backup-data)
-        
+        (asserts! (<= additional-blocks backup-expiry-blocks)
+            err-invalid-backup-data
+        )
+
         (ok (map-set DigitalAssetBackups {
             user: tx-sender,
             backup-id: backup-id,
@@ -1095,8 +1104,10 @@
         )
         (asserts! (is-some backup-exists) err-backup-not-found)
         (asserts! (not (is-eq tx-sender grantee)) err-invalid-backup-data)
-        (asserts! (or (is-eq access-level "READ") (is-eq access-level "FULL")) err-invalid-backup-data)
-        
+        (asserts! (or (is-eq access-level "READ") (is-eq access-level "FULL"))
+            err-invalid-backup-data
+        )
+
         (ok (map-set BackupSharedAccess {
             user: tx-sender,
             backup-id: backup-id,
@@ -1114,14 +1125,12 @@
         (backup-id (buff 32))
         (grantee principal)
     )
-    (let (
-            (backup-exists (map-get? DigitalAssetBackups {
-                user: tx-sender,
-                backup-id: backup-id,
-            }))
-        )
+    (let ((backup-exists (map-get? DigitalAssetBackups {
+            user: tx-sender,
+            backup-id: backup-id,
+        })))
         (asserts! (is-some backup-exists) err-backup-not-found)
-        
+
         (ok (map-delete BackupSharedAccess {
             user: tx-sender,
             backup-id: backup-id,
@@ -1140,15 +1149,15 @@
             (current-backups (default-to u0 (map-get? UserBackupCounts tx-sender)))
         )
         (asserts! (is-some backup-exists) err-backup-not-found)
-        
+
         ;; Delete backup and update count
         (map-delete DigitalAssetBackups {
             user: tx-sender,
             backup-id: backup-id,
         })
-        
+
         (map-set UserBackupCounts tx-sender (- current-backups u1))
-        
+
         ;; Log the deletion
         (map-set BackupAccessLog {
             user: tx-sender,
@@ -1158,7 +1167,7 @@
             access-time: burn-block-height,
             access-type: "DELETE",
         })
-        
+
         (ok true)
     )
 )
@@ -1209,12 +1218,10 @@
         (user principal)
         (backup-id (buff 32))
     )
-    (let (
-            (backup-data (map-get? DigitalAssetBackups {
-                user: user,
-                backup-id: backup-id,
-            }))
-        )
+    (let ((backup-data (map-get? DigitalAssetBackups {
+            user: user,
+            backup-id: backup-id,
+        })))
         (if (is-some backup-data)
             (> burn-block-height (get expiry-time (unwrap-panic backup-data)))
             true
@@ -1226,15 +1233,64 @@
         (user principal)
         (backup-id (buff 32))
     )
-    (let (
-            (backup-data (map-get? DigitalAssetBackups {
-                user: user,
-                backup-id: backup-id,
-            }))
-        )
+    (let ((backup-data (map-get? DigitalAssetBackups {
+            user: user,
+            backup-id: backup-id,
+        })))
         (if (is-some backup-data)
             (some (get expiry-time (unwrap-panic backup-data)))
             none
         )
+    )
+)
+
+(define-public (rotate-backup-key
+        (backup-id (buff 32))
+        (old-key-hash (buff 32))
+        (new-key-hash (buff 32))
+        (new-encrypted-data (string-utf8 1000))
+    )
+    (let (
+            (backup-data (unwrap!
+                (map-get? DigitalAssetBackups {
+                    user: tx-sender,
+                    backup-id: backup-id,
+                })
+                err-backup-not-found
+            ))
+            (current-time burn-block-height)
+            (expected-old (sha256 (concat (unwrap-panic (to-consensus-buff? tx-sender))
+                (concat backup-id old-key-hash)
+            )))
+            (new-metadata (sha256 (concat (unwrap-panic (to-consensus-buff? tx-sender))
+                (concat backup-id new-key-hash)
+            )))
+        )
+        (asserts! (is-eq expected-old (get metadata-hash backup-data))
+            err-invalid-encryption-key
+        )
+        (asserts! (> (len new-encrypted-data) u0) err-invalid-backup-data)
+        (asserts! (<= (len new-encrypted-data) max-backup-size)
+            err-invalid-backup-data
+        )
+        (asserts! (> (len new-key-hash) u0) err-invalid-encryption-key)
+        (map-set DigitalAssetBackups {
+            user: tx-sender,
+            backup-id: backup-id,
+        }
+            (merge backup-data {
+                encrypted-data: new-encrypted-data,
+                metadata-hash: new-metadata,
+            })
+        )
+        (map-set BackupAccessLog {
+            user: tx-sender,
+            backup-id: backup-id,
+            accessor: tx-sender,
+        } {
+            access-time: current-time,
+            access-type: "ROTATE",
+        })
+        (ok true)
     )
 )
